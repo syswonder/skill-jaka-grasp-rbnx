@@ -109,6 +109,22 @@ def _floats(cfg: dict, key: str) -> Optional[list[float]]:
         return None
 
 
+def _flag(cfg: dict, key: str, default: bool) -> bool:
+    """Boolean config: accept a real bool or the strings true/false/1/0;
+    anything else warns -> default."""
+    raw = cfg.get(key, default)
+    if isinstance(raw, bool):
+        return raw
+    text = str(raw).strip().lower()
+    if text in ("true", "1", "yes"):
+        return True
+    if text in ("false", "0", "no"):
+        return False
+    print(f"{LOG_PREFIX} config {key}: {raw!r} not a bool; using {default}",
+          flush=True)
+    return default
+
+
 def _choice(cfg: dict, key: str, allowed: tuple, default: str) -> str:
     """One of `allowed` (case-insensitive); anything else warns -> default."""
     raw = cfg.get(key, default)
@@ -259,6 +275,9 @@ class SkillConfig:
     yolo_two_frame_interval_s: float = 0.7
     yolo_two_frame_iou: float = 0.3
     yolo_class_aliases: dict = field(default_factory=dict)
+    # Two-pass VLM locate (coarse full frame -> close-up on the crop). On by
+    # default; disable to send one whole-frame call per locate.
+    vlm_refine_crop: bool = True
     # rz = radians(grasp_yaw_offset_deg - degrees(yaw)) for rotated targets
     # (AIIT jaka parity: their jaka_catch_rot_offset_deg=-90, same rig)
     grasp_yaw_offset_deg: float = -90.0
@@ -361,6 +380,7 @@ class SkillConfig:
             yolo_two_frame_iou=_num(
                 cfg, "yolo_two_frame_iou", 0.3, minimum=0.0, maximum=1.0),
             yolo_class_aliases=_aliases(cfg, "yolo_class_aliases"),
+            vlm_refine_crop=_flag(cfg, "vlm_refine_crop", True),
             grasp_yaw_offset_deg=_num(cfg, "grasp_yaw_offset_deg", -90.0),
             vlm_base_url=_text(cfg, "vlm_base_url", ""),
             vlm_api_key=_text(cfg, "vlm_api_key", ""),

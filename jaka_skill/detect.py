@@ -10,8 +10,11 @@ detect(object_name) dispatches on `detect_scheme`:
         rotation: bbox_2d = [x_min, y_min, x_max, y_max, rotation_deg]
         (the ecosystem seam shape — same 5th element the agilex grasp_pose
         service consumes), which the pick flow turns into gripper yaw.
-  vlm   one open-vocabulary multimodal call -> pixel bbox (no rotation,
-        bbox_2d has 4 elements; the pick keeps the fixed grasp_rpy).
+  vlm   open-vocabulary multimodal locate -> pixel bbox (no rotation,
+        bbox_2d has 4 elements; the pick keeps the fixed grasp_rpy). Pass 1
+        on the whole frame, pass 2 (`vlm_refine_crop`, default on) on a
+        padded target crop to tighten the centre; pass 2 is dropped whenever
+        it is missing, invalid or disagrees, so it cannot cost a locate.
   auto  routes per request: a name the loaded yolo weights cover (alias map
         + the weights' own class names) goes to yolo, anything else to vlm.
         A yolo miss is not retried through vlm.
@@ -40,6 +43,10 @@ _MODEL = None
 _MODEL_PATH = ""
 _MODEL_LOCK = threading.Lock()
 
+# Close-up refine is accepted only when it overlaps the coarse box this much
+# (real target = stable across passes, a hallucinated close-up = not).
+_REFINE_IOU = 0.3
+
 
 @dataclass
 class DetectConfig:
@@ -57,6 +64,12 @@ class DetectConfig:
     vlm_api_key: str = ""
     vlm_model: str = ""
     vlm_timeout_s: float = 60.0
+    # Two-pass locate: a coarse call on the whole frame, then one close-up
+    # call on the padded target crop. Tightens the bbox centre, which is
+    # what the arm is commanded to. Falls back to the coarse box whenever
+    # the close-up is absent/invalid/disagreeing, so it can never fail a
+    # locate the coarse call would have found.
+    vlm_refine_crop: bool = True
     frame_max_age_s: float = 1.0
     frame_wait_s: float = 5.0
 
@@ -285,31 +298,94 @@ class Detector:
     # ── vlm path ──────────────────────────────────────────────────────────
 
     def _detect_via_vlm(self, object_name: str) -> dict:
-        """One open-vocabulary multimodal call: current frame + the user's
-        request go to a vision LLM, which returns a pixel bbox."""
-        import cv2
-
-        cfg = self.cfg
-        if not cfg.vlm_ready:
+        """Open-vocabulary locate: current frame + the object name to a vision
+        LLM. Coarse pass on the full frame, then (when `vlm_refine_crop`) one
+        close-up pass on a target crop to tighten the centre the arm uses."""
+        if not self.cfg.vlm_ready:
             raise RuntimeError(
                 "detection_failed: VLM not configured "
                 "(set vlm_base_url / vlm_api_key / vlm_model in the skill "
                 "config block)")
 
         frame = self._frame()
-        ok, enc = cv2.imencode(".jpg", frame)
-        if not ok:
-            raise RuntimeError("detection_failed: could not JPEG-encode frame")
-        b64 = base64.b64encode(enc.tobytes()).decode("ascii")
-        h, w = frame.shape[:2]
+        bbox, confidence = self._vlm_locate(frame, object_name)  # full frame
+        if self.cfg.vlm_refine_crop:
+            refined = self._vlm_refine(frame, object_name, bbox)
+            if refined is not None:
+                bbox, confidence = refined
+        log.info("vlm locate: user '%s' -> bbox %s", object_name, bbox)
+        return {
+            "success": True,
+            "bbox_2d": bbox,
+            "confidence": confidence,
+            "message": f"vlm located {object_name}",
+        }
+
+    def _vlm_locate(self, image, object_name: str,
+                    offset=(0, 0)) -> tuple:
+        """One locate call on `image` -> (bbox, confidence). `offset` maps the
+        box back to original-frame pixels when `image` is a crop. Raises
+        RuntimeError(detection_failed) on a miss or a malformed reply."""
+        h, w = image.shape[:2]
         prompt = (
             "你是抓取目标定位器。图片是一张桌面俯视图,宽%d像素,高%d像素。\n"
             f"用户请求: {object_name}\n"
             "在图中定位用户请求的物体,只输出JSON: "
-            "{\"present\": true, \"bbox\": [x_min, y_min, x_max, y_max]} 或 "
-            "{\"present\": false}。bbox 为像素坐标,必须在图像范围内,"
-            "恰好框住目标;图中没有该物体时输出 {\"present\": false}。"
+            "{\"present\": true, \"bbox\": [x_min, y_min, x_max, y_max], "
+            "\"confidence\": 0到1} 或 {\"present\": false}。bbox 为像素坐标,"
+            "必须在图像范围内,恰好框住目标;不确定或图中没有该物体时输出 "
+            "{\"present\": false}。"
         ) % (w, h)
+        parsed = self._vlm_ask(image, prompt)
+        if not parsed.get("present", False):
+            raise RuntimeError(
+                f"detection_failed: object '{object_name}' not detected "
+                f"(VLM found nothing)")
+        x1, y1, x2, y2 = _clamp_bbox(parsed.get("bbox"), w, h)
+        ox, oy = offset
+        return ([x1 + ox, y1 + oy, x2 + ox, y2 + oy],
+                _confidence(parsed.get("confidence")))
+
+    def _vlm_refine(self, frame, object_name: str, coarse) -> Optional[tuple]:
+        """Re-locate on a padded crop around the coarse box. Accepted only
+        when it overlaps the coarse box (IoU > _REFINE_IOU); otherwise the
+        coarse box stands. A locate the coarse pass would have succeeded must
+        never fail because of the close-up, so every close-up error returns
+        None instead of propagating."""
+        h, w = frame.shape[:2]
+        x1, y1, x2, y2 = coarse
+        pad_x = 0.5 * (x2 - x1)
+        pad_y = 0.5 * (y2 - y1)
+        cx1 = int(max(0, math.floor(x1 - pad_x)))
+        cy1 = int(max(0, math.floor(y1 - pad_y)))
+        cx2 = int(min(w, math.ceil(x2 + pad_x) + 1))
+        cy2 = int(min(h, math.ceil(y2 + pad_y) + 1))
+        if cx2 - cx1 < 16 or cy2 - cy1 < 16:
+            return None
+        try:
+            bbox, confidence = self._vlm_locate(
+                frame[cy1:cy2, cx1:cx2], object_name, offset=(cx1, cy1))
+        except RuntimeError as e:  # noqa: BLE001
+            log.warning("vlm refine skipped (%s) — keeping coarse box", e)
+            return None
+        agree = self._bbox_iou(coarse, bbox)
+        if agree < _REFINE_IOU:
+            log.warning("vlm refine disagreed (iou %.2f) — keeping coarse box",
+                        agree)
+            return None
+        log.info("vlm refine: iou %.2f -> bbox %s", agree, bbox)
+        return bbox, confidence
+
+    def _vlm_ask(self, image, prompt: str) -> dict:
+        """One multimodal call on `image`; returns the parsed JSON object.
+        Raises detection_failed on any transport or parse problem."""
+        import cv2
+
+        cfg = self.cfg
+        ok, enc = cv2.imencode(".jpg", image)
+        if not ok:
+            raise RuntimeError("detection_failed: could not JPEG-encode frame")
+        b64 = base64.b64encode(enc.tobytes()).decode("ascii")
         payload = json.dumps({
             "model": cfg.vlm_model,
             "messages": [{"role": "user", "content": [
@@ -328,26 +404,58 @@ class Detector:
         try:
             with urllib.request.urlopen(req, timeout=cfg.vlm_timeout_s) as r:
                 body = json.loads(r.read().decode("utf-8"))
-            parsed = json.loads(str(body["choices"][0]["message"]["content"]))
+            content = body["choices"][0]["message"]["content"]
         except Exception as e:  # noqa: BLE001
             log.warning("pick VLM failed: %s", e)
             raise RuntimeError(f"detection_failed: VLM call failed: {e}")
+        return _json_object(content)
 
-        if not parsed.get("present", False):
-            raise RuntimeError(
-                f"detection_failed: object '{object_name}' not detected "
-                f"(VLM found nothing)")
-        try:
-            bbox = [float(x) for x in parsed["bbox"]]
-            assert len(bbox) == 4
-        except (KeyError, TypeError, ValueError, AssertionError) as e:
-            log.warning("pick VLM bad bbox: %r (%s)", parsed.get("bbox"), e)
-            raise RuntimeError(f"detection_failed: VLM returned bad bbox: {e}")
 
-        log.info("vlm locate: user '%s' -> bbox %s", object_name, bbox)
-        return {
-            "success": True,
-            "bbox_2d": bbox,
-            "confidence": 1.0,
-            "message": f"vlm located {object_name}",
-        }
+def _json_object(content) -> dict:
+    """Model reply -> a JSON object. Tolerates a ``` fence and a list of
+    content parts (some gateways split text across parts)."""
+    if isinstance(content, list):
+        content = "".join(part.get("text", "") for part in content
+                          if isinstance(part, dict))
+    if not isinstance(content, str):
+        raise RuntimeError(
+            f"detection_failed: VLM returned no text "
+            f"({type(content).__name__})")
+    text = content.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1].rsplit("```", 1)[0].strip()
+    try:
+        parsed = json.loads(text)
+    except (json.JSONDecodeError, ValueError) as e:
+        raise RuntimeError(f"detection_failed: VLM returned non-JSON: {e}")
+    if not isinstance(parsed, dict):
+        raise RuntimeError("detection_failed: VLM JSON is not an object")
+    return parsed
+
+
+def _clamp_bbox(raw, width: int, height: int) -> list:
+    """A 4-number pixel box clamped into the image. Raises detection_failed
+    on a malformed or degenerate box: the model's box is advisory but the
+    arm still needs a real centre."""
+    try:
+        x1, y1, x2, y2 = (float(v) for v in raw)
+    except (TypeError, ValueError) as e:
+        raise RuntimeError(f"detection_failed: VLM returned bad bbox: {e}")
+    x1, x2 = sorted((x1, x2))
+    y1, y2 = sorted((y1, y2))
+    x1, x2 = min(max(x1, 0.0), width - 1.0), min(max(x2, 0.0), width - 1.0)
+    y1, y2 = min(max(y1, 0.0), height - 1.0), min(max(y2, 0.0), height - 1.0)
+    if x2 - x1 < 2.0 or y2 - y1 < 2.0:
+        raise RuntimeError(
+            "detection_failed: VLM bbox degenerate: "
+            f"{[round(v, 1) for v in (x1, y1, x2, y2)]}")
+    return [x1, y1, x2, y2]
+
+
+def _confidence(value, default: float = 1.0) -> float:
+    """Clamp a model-reported confidence into [0, 1]; default when absent."""
+    try:
+        c = float(value)
+    except (TypeError, ValueError):
+        return default
+    return max(0.0, min(1.0, c)) if math.isfinite(c) else default

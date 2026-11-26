@@ -218,13 +218,21 @@ config:
   grasp_yaw_offset_deg: -90
 
   # VLM open-vocabulary detector (REQUIRED for pick when detect_scheme=vlm).
-  # One multimodal call returns a pixel bbox for the requested object (no
-  # rotation — grasp keeps the fixed grasp_rpy). Reuse the deploy's VLM key
-  # (see start.sh / .vlmkey) or a separate vision endpoint.
+  # Locates the requested object as a pixel bbox (no rotation — grasp keeps
+  # the fixed grasp_rpy). Reuse the deploy's VLM key (see start.sh /
+  # .vlmkey) or a separate vision endpoint.
   # vlm_base_url: https://api.example.com/v1
   # vlm_api_key: <YOUR_VLM_API_KEY>
   # vlm_model: <a MULTIMODAL model — must accept image input>
   vlm_timeout_s: 60.0
+
+  # bool, default: true. Two-pass locate: a coarse call on the whole frame,
+  # then one close-up call on a padded crop of the target to tighten the
+  # bbox centre (what the arm is commanded to). The close-up is used only
+  # when it overlaps the coarse box (IoU > 0.3) and never by itself fails a
+  # locate — any close-up miss/invalid reply/disagreement keeps the coarse
+  # box. Set false to send exactly one whole-frame call per locate.
+  vlm_refine_crop: true
 
   # float, seconds, default: 1.0. A camera frame older than this is stale.
   frame_max_age_s: 1.0

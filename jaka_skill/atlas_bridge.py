@@ -190,6 +190,7 @@ def init(cfg: dict):
         vlm_api_key=_config.vlm_api_key,
         vlm_model=_config.vlm_model,
         vlm_timeout_s=_config.vlm_timeout_s,
+        vlm_refine_crop=_config.vlm_refine_crop,
         frame_max_age_s=_config.frame_max_age_s,
         frame_wait_s=_config.frame_wait_s,
     ))
